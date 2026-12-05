@@ -1,0 +1,93 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+    --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: #080c12;
+    color: #f3f7ff;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #080c12;
+    background-image:
+      radial-gradient(960px 480px at 12% -6%, rgba(16, 185, 129, 0.14), transparent 62%),
+      radial-gradient(820px 440px at 95% 4%, rgba(99, 244, 204, 0.08), transparent 60%);
+    background-attachment: fixed;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature dark-mode green gradient utilities */
+.green-grad {
+  background-image: linear-gradient(135deg, #63f4cc 0%, #2dd4bf 45%, #10b981 100%);
+}
+
+.green-grad-hover:hover {
+  filter: brightness(1.07);
+}
+
+.green-grad-text {
+  background-image: linear-gradient(135deg, #8ff8dc 0%, #63f4cc 50%, #34d399 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.green-surface-grad {
+  background-image: linear-gradient(135deg, rgba(16, 185, 129, 0.14) 0%, rgba(14, 22, 34, 0.94) 52%, rgba(9, 14, 22, 0.98) 100%);
+}
+
+/* Subtle horizontal rail scrollbar */
+.rail-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(99, 244, 204, 0.2) transparent;
+}
+.rail-scroll::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+.rail-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.rail-scroll::-webkit-scrollbar-thumb {
+  background: rgba(99, 244, 204, 0.2);
+  border-radius: 3px;
+}
+.rail-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(99, 244, 204, 0.35);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
-// Publishes the static frontend (public/ + hls.js) into a web root and pre-compresses it
+// Publishes the built frontend (dist/, from `npm run build`) into a web root and pre-compresses it
 // (.gz and .br) so Nginx can serve it with gzip_static / brotli_static at zero CPU cost.
-// Usage: node scripts/build.js /var/www/tv
+// Usage: npm run build && node scripts/build.js /var/www/tv
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -12,12 +12,9 @@ if (!process.argv[2] && !process.env.WEB_ROOT) {
   console.error('usage: node scripts/build.js <web-root>');
   process.exit(1);
 }
-const src = path.join(__dirname, '..', 'public');
-let hls;
-try {
-  hls = require.resolve('hls.js/dist/hls.min.js');
-} catch {
-  console.error('hls.js missing — run `npm install --omit=dev` first');
+const src = path.join(__dirname, '..', 'dist');
+if (!fs.existsSync(path.join(src, 'index.html'))) {
+  console.error('dist/ is missing — run `npm run build` first');
   process.exit(1);
 }
 
@@ -39,5 +36,4 @@ function walk(dir, rel = '') {
 }
 
 walk(src);
-put(path.join(dest, 'vendor', 'hls.min.js'), fs.readFileSync(hls));
 console.log(`Frontend published to ${dest}`);

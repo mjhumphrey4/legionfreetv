@@ -19,12 +19,14 @@ command -v nginx >/dev/null || { echo "Nginx is required: apt install nginx"; ex
 
 id tvplayer >/dev/null 2>&1 || useradd --system --home-dir "$APP" --shell /usr/sbin/nologin tvplayer
 
-# Application (Node: channel list refresher + HLS proxy)
+# Build the frontend (needs dev dependencies; the runtime itself has none)
+(cd "$SRC" && npm ci --no-audit --no-fund && npm run build)
+
+# Application (Node: channel list refresher, stream tester, HLS proxy, program guide)
 mkdir -p "$APP/scripts" "$WEB/api" "$DATA"
-install -m 644 "$SRC/server.js" "$SRC/package.json" "$SRC/package-lock.json" "$APP/"
+install -m 644 "$SRC/server.js" "$SRC/epg.js" "$SRC/package.json" "$APP/"
 install -m 644 "$SRC/scripts/build.js" "$APP/scripts/"
-mkdir -p "$APP/public" && cp -r "$SRC/public/." "$APP/public/"
-(cd "$APP" && npm ci --omit=dev --no-audit --no-fund)
+rm -rf "$APP/dist" && cp -r "$SRC/dist" "$APP/dist"
 
 # Static frontend -> /var/www/tv (pre-compressed)
 (cd "$APP" && node scripts/build.js "$WEB")

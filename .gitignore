@@ -1,2 +1,6 @@
 node_modules
+dist
 .data-cache.json
+.health-cache.json
+.reach-cache.json
+.env*

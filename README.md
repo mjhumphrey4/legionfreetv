@@ -2,25 +2,39 @@
 
 Fast, login-free live TV for ~12,000 free channels worldwide, built on the [iptv-org](https://iptv-org.github.io/) API.
 
-- **Zero build step.** Vanilla JS frontend + a single dependency-free Node server (only `hls.js` is installed, and it is served locally).
-- **Home screen built around you:** the visitor's country is auto-detected and its channels are shown first ("📍 Popular in …"), followed by favorites, continue watching, browse-by-country and category rails. The header country picker overrides detection (remembered in the browser).
-- **While watching**, a "You might also like watching" rail appears right under the player (same categories / country, higher quality first). Prev/Next walk the rail or list you launched from.
-- **Uniform cards:** every logo sits in the same 16:10 tile (letterboxed, `object-fit: contain`); missing or broken logos become colored initials tiles. Dark-green gradient theme, responsive, sticky player on phones.
-- **Instant search** across name, network, alt-names, country and category; 12k channels filtered in a few ms, fully client-side.
-- **Categories + country filter**, favorites, recently watched, deep links (`#cat=news&cc=FR&ch=France24.fr`).
-- **Resilient player** (hls.js): adaptive bitrate, quality picker, multi-source failover, stall watchdog, PiP, fullscreen, media keys, keyboard shortcuts.
-- **Smart routing:** tries the stream directly (zero server bandwidth); if it fails (no CORS / http mixed content / needs a Referer), it falls back to the built-in signed HLS proxy and remembers which hosts need it.
-- Channel data is refreshed from iptv-org every 3 h, cached on disk, and served pre-compressed (~600 KB brotli).
-- NSFW and closed channels are excluded.
+- **React + Tailwind frontend** (built with Vite) and a single dependency-free Node server; `hls.js` is bundled into the player chunk.
+- **Playable channels first, always.** Every stream is tested from the machine running the server. In every list (home rails, categories, countries, search, favorites, history) channels that cannot play for the viewer, region-locked ones and then offline ones, are sorted last and shown dimmed with a badge.
+- **Per-viewer geo logic.** The server's test result is only valid for the country it ran from, so the browser combines it with the viewer's detected country, the upstream geo-blocked flag, the channel's home country, what this browser has played before and what other viewers from the same country reported (see "How playability is decided").
+- **Live program guide.** "Now / Up next" with a progress bar on cards, rows and the player, from public XMLTV feeds (kanya.io, epg.pw) streamed and cached by the server.
+- **Home screen built around you:** the visitor's country is auto-detected and its channels are shown first, followed by favorites, continue watching and category rails.
+- **Instant client-side search**, categories, country filter, favorites, history, deep links (`#cat=news&cc=FR&ch=France24.fr`).
+- **Resilient player** (hls.js): adaptive bitrate, quality picker, multi-source failover (best source for the viewer first), stall watchdog, PiP, fullscreen, keyboard shortcuts.
+- **Smart routing:** tries the stream directly (zero server bandwidth); if it fails (no CORS / mixed content / needs a Referer), it falls back to the built-in signed HLS proxy.
+- Channel data is refreshed from iptv-org every 3 h, cached on disk and served pre-compressed. NSFW and closed channels are excluded.
+
+## How playability is decided
+
+1. **Server test (your own connection).** `server.js` fetches playlist, variant and first segment bytes of every stream (`PROBE_CONCURRENCY` in parallel) and stores `ok`, `restricted` (401/403/451), `dead`, with the country it tested from (`/api/health` shows progress and totals). Run the server on your own machine (`npm start`) to test with your connection; copy `.health-cache.json` to a production `DATA_DIR` to reuse the result. Results measured from a different country are discarded automatically.
+2. **Per viewer** ([src/data/reach.ts](src/data/reach.ts)): each stream gets a tier for the visitor, a channel takes its best stream.
+
+| Tier | Meaning |
+|---|---|
+| verified | worked from the visitor's country (same country as the test, played in this browser, or reported by other viewers there) |
+| likely | worked from the test country and is not geo-flagged, or geo-flagged but the viewer is in the channel's home country |
+| unknown | not tested yet |
+| region-locked | restricted/flagged for the viewer's country, or failed for viewers there |
+| offline | dead from the test country |
+
+3. **Learning.** When playback succeeds or every route of a source fails, the browser stores it locally and sends it to `/api/report`. The server keeps it per visitor country (a source needs two distinct reporters to be marked unplayable) and returns it from `/api/reach`, so the ordering gets better for each country over time. Visitors on the server's own machine/LAN are treated as being in the server's country.
 
 ## Production: Nginx + `/var/www/tv` (recommended)
 
-Nginx serves everything static (frontend, pre-compressed, and the channel list); a small Node service only refreshes the channel list and proxies HLS for streams that can't play directly. Nginx also caches proxied segments, so many viewers of one channel cost a single upstream fetch.
+Nginx serves everything static (frontend, pre-compressed, and the channel list); a small Node service refreshes and tests the channel list, serves the program guide and playability APIs, and proxies HLS for streams that can't play directly. Nginx also caches proxied segments, so many viewers of one channel cost a single upstream fetch.
 
 ```
 Browser ──► Nginx :443 ──► /var/www/tv/*            (static, gzip/brotli_static)
                       ├──► /var/www/tv/api/data.json (written by Node every 3 h)
-                      └──► 127.0.0.1:3000  /hls/* /seg/*   (Node, cached by Nginx)
+                      └──► 127.0.0.1:3000  /hls/* /seg/* /api/{geo,reach,report,epg/batch,health}
 ```
 
 On a Debian/Ubuntu server with Node 18+ and Nginx installed, copy this folder to the server and:
@@ -43,9 +57,12 @@ Optional: install the Nginx brotli module and uncomment `brotli_static on;` in `
 Requires Node 18+.
 
 ```bash
-npm install --omit=dev
-npm start                # http://0.0.0.0:3000
+npm install
+npm run build            # Vite build -> dist/
+npm start                # http://0.0.0.0:3000 (starts testing every stream right away)
 ```
+
+Development with hot reload: run `npm start` in one terminal and `npm run dev` in another (Vite proxies `/api`, `/hls`, `/seg` to port 3000).
 
 Docker:
 
@@ -71,19 +88,22 @@ tv.example.com {
 | `MAX_PROXY_CONNS` | `500` | Concurrent proxied requests before returning 503 |
 | `SECRET` | random per start | HMAC key for proxy URLs; set it so playback survives restarts / multiple instances |
 | `REFRESH_HOURS` | `3` | Channel list refresh interval |
-| `DATA_DIR` | app dir | Where `.data-cache.json` is stored |
+| `DATA_DIR` | app dir | Where `.data-cache.json`, `.health-cache.json` and `.reach-cache.json` are stored |
 | `WEB_ROOT` | unset | Production mode: Node stops serving static files, writes `api/data.json(.gz/.br)` here and listens on `127.0.0.1` |
-| `PROBE` / `PROBE_CONCURRENCY` | on / `128` | `PROBE=off` disables the background stream checker (dead streams are hidden, region-restricted ones ranked last) |
+| `PROBE` / `PROBE_CONCURRENCY` | on / `64` | `PROBE=off` disables the background stream tester (streams are then ordered by the geo flag only) |
+| `PROBE_COUNTRY` | auto | Country the server tests from (auto-detected with `api.country.is`; set it if that lookup is blocked) |
+| `STATIC_DIR` | `dist` | Folder with the built frontend |
 | `GEOIP` | on | `GEOIP=off` stops `/api/geo` from looking up visitor IPs with `api.country.is` (CDN headers such as `CF-IPCountry` are still used; the browser then falls back to timezone/language) |
 | `IPTV_API` | `https://iptv-org.github.io/api` | API base |
 
 ### Country auto-detection
 
-Order: your saved choice → `/api/geo` (CDN country header, else a cached IP lookup of the visitor's IP; Nginx passes it via `X-Real-IP`) → browser timezone (`/tz.json`) → browser language. The IP lookup sends only the visitor IP to `api.country.is` and results are cached per /24 for 24 h.
+Order: your saved choice → `/api/reach` (CDN country header, else a cached IP lookup of the visitor's IP; Nginx passes it via `X-Real-IP`) → browser timezone (`/tz.json`) → browser language. The IP lookup sends only the visitor IP to `api.country.is` and results are cached per /24 for 24 h.
 
 ### Notes
 
 - The proxy only fetches URLs listed in the iptv-org data or found inside their playlists (HMAC-signed), and refuses private/internal IPs, so it is not an open proxy.
 - Proxy traffic uses your server's bandwidth. Most HTTPS streams with CORS play directly from the viewer's browser.
-- Many free streams are geo-restricted or go offline; the player automatically tries the channel's other sources.
+- Many free streams are geo-restricted or go offline; they are listed last and the player automatically tries the channel's other sources.
+- Program guides are only as good as the public feeds: coverage varies by country and many small channels have no guide.
 - Shortcuts: `/` search · `space`/`k` play-pause · `m` mute · `f` fullscreen · `[` `]` prev/next channel · `↑` `↓` volume.

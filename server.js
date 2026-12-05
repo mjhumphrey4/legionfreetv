@@ -1,8 +1,12 @@
 'use strict';
+// dns.lookup runs on libuv's threadpool (4 threads by default); the stream tester needs far more parallel lookups.
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
 /*
- * LegionFreeTv server — zero runtime dependencies besides hls.js (served as a static asset).
+ * LegionFreeTv server — zero runtime dependencies.
  *  - Builds a compact channel/stream dataset from the iptv-org API and refreshes it periodically.
- *  - Serves the static frontend with in-memory brotli/gzip.
+ *  - Tests every stream from this machine's connection and records ok / restricted / dead (plus the country tested from).
+ *  - Learns per-country playability from viewer reports (/api/reach, /api/report) and serves the live program guide (epg.js).
+ *  - Serves the built frontend (dist/) with in-memory brotli/gzip.
  *  - Offers a signed HLS pass-through proxy so streams that lack CORS headers or are plain
  *    http (mixed content) still play. It is NOT an open proxy: only known stream URLs and
  *    URLs found inside their playlists (HMAC-signed) can be fetched, and private IPs are blocked.
@@ -16,6 +20,7 @@ const dns = require('dns');
 const net = require('net');
 const crypto = require('crypto');
 const { pipeline } = require('stream');
+const epg = require('./epg');
 
 const PORT = +process.env.PORT || 3000;
 const WEB_ROOT = process.env.WEB_ROOT || ''; // production: Nginx serves this dir; Node only proxies + refreshes data
@@ -25,12 +30,15 @@ const MAX_PROXY_CONNS = +process.env.MAX_PROXY_CONNS || 500;
 const REFRESH_MS = (+process.env.REFRESH_HOURS || 3) * 3600e3;
 const API = process.env.IPTV_API || 'https://iptv-org.github.io/api';
 const SECRET = process.env.SECRET || crypto.randomBytes(32).toString('hex');
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = process.env.STATIC_DIR || path.join(__dirname, 'dist'); // output of `npm run build`
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 const CACHE_FILE = path.join(DATA_DIR, '.data-cache.json');
 const HEALTH_FILE = path.join(DATA_DIR, '.health-cache.json');
-const PROBE = process.env.PROBE !== 'off'; // verify streams from this server and rank/drop them accordingly
-const PROBE_CONC = +process.env.PROBE_CONCURRENCY || 48;
+const REACH_FILE = path.join(DATA_DIR, '.reach-cache.json');
+const PROBE = process.env.PROBE !== 'off'; // test every stream from THIS machine's connection and rank accordingly
+const PROBE_CONC = +process.env.PROBE_CONCURRENCY || 96;
+const CONFIRM_CONC = +process.env.CONFIRM_CONCURRENCY || 32;
+let PC = (process.env.PROBE_COUNTRY || '').toUpperCase(); // country this server tests from (auto-detected when empty)
 
 // ---------------------------------------------------------------- dataset
 let STREAMS = Object.create(null); // sid -> {url, ua, ref}; sid is a stable hash so ids survive list refreshes
@@ -95,7 +103,7 @@ function build(channels, streams, logos, categories, countries) {
   for (const o of out.values()) {
     o.e.sort((a, b) => a.geo - b.geo || b.https - a.https || b.q - a.q);
     o.q = Math.max(...o.e.map((e) => e.q));
-    o.s = o.e.map((e) => [e.sid, e.q, e.url]);
+    o.s = o.e.map((e) => [e.sid, e.q, e.url, e.geo ? 1 : 0]);
     delete o.e;
     if (!o.x) delete o.x;
     list.push(o);
@@ -144,24 +152,22 @@ async function publish(streams, data) {
 let BASE = null; // unfiltered channel list; health data is applied on top of it
 let H = Object.create(null); // sid -> [state, timestamp]; state: 1 ok, 2 restricted (401/403/451), -1 dead
 try {
-  H = Object.assign(H, JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8')));
+  const saved = JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8'));
+  Object.assign(H, saved.h || {});
+  if (!PC && saved.pc) PC = saved.pc;
 } catch {}
 
-// Drops dead streams and ranks the rest: verified (1) > unverified (0) > restricted (2, may work in the viewer's own region).
-const RANK = { 1: 0, 0: 1, 2: 2 };
+// Nothing is dropped: streams are only ranked. verified (1) > untested (0) > restricted (2) > dead (-1).
+// The browser re-ranks per viewer country (see src/data/reach.ts) because restricted/dead is relative to where we probe from.
+const RANK = { 1: 0, 0: 1, 2: 2, '-1': 3 };
 function apply(base) {
   const ch = [];
   for (const c of base.ch) {
-    const s = [];
-    for (const [sid, q, url] of c.s) {
-      const h = H[sid] ? H[sid][0] : 0;
-      if (h !== -1) s.push([sid, q, url, h]);
-    }
-    if (!s.length) continue;
-    s.sort((a, b) => RANK[a[3]] - RANK[b[3]]); // stable: keeps the https/quality order within a class
+    const s = c.s.map(([sid, q, url, geo]) => [sid, q, url, H[sid] ? H[sid][0] : 0, geo || 0]);
+    s.sort((a, b) => RANK[a[3]] - RANK[b[3]]); // stable: keeps the geo/https/quality order within a class
     ch.push({ ...c, s, q: Math.max(...s.map((x) => x[1])) });
   }
-  return { ...base, ch };
+  return { ...base, pc: PC, ch };
 }
 
 async function refreshData() {
@@ -221,7 +227,7 @@ function firstUri(text, tag) {
 }
 
 // Fetches playlist -> first variant playlist -> first bytes of the first segment.
-async function probe(sid) {
+async function probe(sid, limit = 12e3) {
   const meta = STREAMS[sid];
   let timer;
   const run = async () => {
@@ -241,7 +247,7 @@ async function probe(sid) {
     return b.length ? 1 : -1;
   };
   try {
-    return await Promise.race([run(), new Promise((r) => (timer = setTimeout(() => r(-1), 12e3)))]);
+    return await Promise.race([run(), new Promise((r) => (timer = setTimeout(() => r(-1), limit)))]);
   } catch (e) {
     return [401, 403, 451].includes(e.status) ? 2 : -1;
   } finally {
@@ -251,6 +257,7 @@ async function probe(sid) {
 
 let probing = false;
 let flushing = false;
+const probeStat = { total: 0, done: 0 };
 async function flush() {
   if (flushing || !BASE) return;
   flushing = true;
@@ -258,32 +265,66 @@ async function flush() {
     await publish(STREAMS, apply(BASE));
     const live = {};
     for (const k in STREAMS) if (H[k]) live[k] = H[k];
-    fs.writeFile(HEALTH_FILE, JSON.stringify(live), () => {});
+    fs.writeFile(HEALTH_FILE, JSON.stringify({ pc: PC, h: live }), () => {});
   } finally {
     flushing = false;
   }
 }
 
+// Results are relative to where we test from, so remember that country (and discard results measured elsewhere).
+async function detectProbeCountry() {
+  if (process.env.PROBE_COUNTRY) return;
+  try {
+    const r = await fetch('https://api.country.is/', { signal: AbortSignal.timeout(6000) });
+    const c = r.ok ? String((await r.json()).country || '').toUpperCase() : '';
+    if (!/^[A-Z]{2}$/.test(c)) return;
+    const next = c === 'GB' ? 'UK' : c;
+    if (PC && PC !== next) {
+      console.log(`[probe] country changed ${PC} -> ${next}; discarding old results`);
+      H = Object.create(null);
+    }
+    PC = next;
+  } catch {}
+}
+
 async function runProbe() {
   if (!PROBE || probing) return;
   probing = true;
+  await detectProbeCountry();
   const ttl = REFRESH_MS * 0.8;
+  // H entries: [state, timestamp, confirmed]. A dead verdict only counts once the slow second pass confirmed it.
   const todo = Object.keys(STREAMS)
-    .filter((k) => !H[k] || Date.now() - H[k][1] > ttl)
+    .filter((k) => !H[k] || Date.now() - H[k][1] > ttl || (H[k][0] === -1 && !H[k][2]))
     .sort((a, b) => (H[a] ? H[a][1] : 0) - (H[b] ? H[b][1] : 0));
-  console.log(`[probe] checking ${todo.length} streams`);
-  let i = 0, done = 0;
-  const worker = async () => {
-    while (i < todo.length) {
-      const sid = todo[i++];
-      let r = await probe(sid);
-      if (r === -1) { await sleep(1500); r = await probe(sid); } // confirm before declaring dead
-      H[sid] = [r, Date.now()];
-      if (++done % 3000 === 0) await flush();
-    }
+  probeStat.total = todo.length;
+  probeStat.done = 0;
+  console.log(`[probe] checking ${todo.length} streams from ${PC || 'unknown country'}`);
+
+  const runPool = async (list, conc, limit, onResult) => {
+    let i = 0;
+    const worker = async () => {
+      while (i < list.length) {
+        const sid = list[i++];
+        onResult(sid, await probe(sid, limit));
+        if (++probeStat.done % 2000 === 0) await flush();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(conc, list.length) }, worker));
   };
+
   try {
-    await Promise.all(Array.from({ length: PROBE_CONC }, worker));
+    // Pass 1: fast and wide. Failures are only candidates, because heavy parallelism on one connection causes false timeouts.
+    const suspects = [];
+    await runPool(todo, PROBE_CONC, 12e3, (sid, r) => {
+      if (r === -1) suspects.push(sid);
+      else H[sid] = [r, Date.now()];
+    });
+    // Pass 2: re-test candidates with little parallelism and a longer timeout before calling them dead.
+    console.log(`[probe] pass 1 done; confirming ${suspects.length} failures`);
+    probeStat.total += suspects.length;
+    await runPool(suspects, CONFIRM_CONC, 20e3, (sid, r) => {
+      H[sid] = r === -1 ? [-1, Date.now(), 1] : [r, Date.now()];
+    });
     await flush();
     const c = { 1: 0, 2: 0, '-1': 0 };
     for (const k in STREAMS) if (H[k]) c[H[k][0]]++;
@@ -315,6 +356,9 @@ const MIME = {
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
   '.ico': 'image/x-icon',
 };
 const files = new Map();
@@ -334,20 +378,23 @@ function addFile(urlPath, abs, cache) {
   files.set(urlPath, f);
 }
 function loadStatic() {
+  if (!fs.existsSync(path.join(PUBLIC_DIR, 'index.html'))) {
+    console.warn(`[static] ${PUBLIC_DIR}/index.html missing — run \`npm run build\` first`);
+    return;
+  }
   const walk = (dir, base) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) walk(abs, base + e.name + '/');
-      else addFile('/' + base + e.name, abs, 'no-cache');
+      else {
+        const rel = base + e.name;
+        const cache = rel.startsWith('assets/') ? 'public, max-age=31536000, immutable' : /\.(jpg|png|webp|svg)$/.test(rel) ? 'public, max-age=86400' : 'no-cache';
+        addFile('/' + rel, abs, cache);
+      }
     }
   };
   walk(PUBLIC_DIR, '');
   files.set('/', files.get('/index.html'));
-  try {
-    addFile('/vendor/hls.min.js', require.resolve('hls.js/dist/hls.min.js'), 'public, max-age=86400');
-  } catch {
-    console.warn('[static] hls.js not found — run `npm install`');
-  }
 }
 
 function sendBuf(req, res, f, extra = {}) {
@@ -538,7 +585,8 @@ async function countryOf(req) {
   if (/^[A-Z]{2}$/.test(h) && h !== 'XX' && h !== 'T1') return fix(h);
   const ip = clientIp(req);
   const fam = net.isIP(ip);
-  if (!GEOIP || !fam || isBlockedIp(ip, fam)) return '';
+  if (!GEOIP || !fam) return '';
+  if (isBlockedIp(ip, fam)) return PC; // same machine / LAN as the server: shares its public IP and therefore its country
   const key = fam === 4 ? ip.split('.').slice(0, 3).join('.') : ip.split(':').slice(0, 4).join(':');
   const hit = geoCache.get(key);
   if (hit && hit.exp > Date.now()) return hit.c;
@@ -553,20 +601,117 @@ async function countryOf(req) {
   }
 }
 
+// ---------------------------------------------------------------- per-country reachability (crowd-sourced)
+// Browsers report whether a stream really played for them. Results are kept per visitor country so later visitors
+// from that country get accurate ordering. A stream needs 2 distinct reporters before it is marked unplayable.
+const R = Object.create(null); // cc -> { sid: [okReporters[], badReporters[]] }
+try {
+  Object.assign(R, JSON.parse(fs.readFileSync(REACH_FILE, 'utf8')));
+} catch {}
+let reachDirty = false;
+setInterval(() => {
+  if (!reachDirty) return;
+  reachDirty = false;
+  fs.writeFile(REACH_FILE, JSON.stringify(R), () => {});
+}, 60e3).unref();
+
+const reporterId = (ip) => crypto.createHash('sha1').update('reach:' + ip).digest('base64url').slice(0, 8);
+const reportBudget = new Map(); // ip -> {n, exp}
+
+function addReports(cc, ip, items) {
+  const b = reportBudget.get(ip);
+  if (!b || b.exp < Date.now()) reportBudget.set(ip, { n: items.length, exp: Date.now() + 3600e3 });
+  else if ((b.n += items.length) > 300) return;
+  if (reportBudget.size > 50000) reportBudget.clear();
+  const who = reporterId(ip);
+  const m = R[cc] || (R[cc] = Object.create(null));
+  for (const [sid, v] of items) {
+    if (!STREAMS[sid]) continue;
+    const e = m[sid] || (m[sid] = [[], []]);
+    const mine = e[v === 1 ? 0 : 1];
+    const other = e[v === 1 ? 1 : 0];
+    const at = other.indexOf(who);
+    if (at >= 0) other.splice(at, 1); // latest report from a reporter wins
+    if (!mine.includes(who)) mine.push(who);
+    if (mine.length > 5) mine.shift();
+  }
+  reachDirty = true;
+}
+
+function learnedFor(cc) {
+  const out = {};
+  const m = R[cc];
+  if (!m) return out;
+  for (const sid in m) {
+    const [ok, bad] = m[sid];
+    if (ok.length && ok.length >= bad.length) out[sid] = 1;
+    else if (bad.length >= 2 && bad.length > ok.length) out[sid] = -1;
+  }
+  return out;
+}
+
+function readBody(req, max = 65536) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > max) {
+        reject(new Error('body too large'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+const sendJSON = (res, obj, cache = 'no-store') => {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cache });
+  res.end(JSON.stringify(obj));
+};
+
+async function handlePost(req, res, pathname) {
+  try {
+    if (pathname === '/api/epg/batch') {
+      const body = JSON.parse(await readBody(req));
+      const list = Array.isArray(body.channels) ? body.channels.slice(0, 60) : [];
+      const channels = list
+        .filter((x) => x && typeof x.i === 'string' && typeof x.n === 'string' && x.i.length < 120 && x.n.length < 200)
+        .map((x) => ({ i: x.i, n: x.n, c: typeof x.c === 'string' ? x.c.toUpperCase() : '' }));
+      return sendJSON(res, epg.lookupBatch(channels));
+    }
+    if (pathname === '/api/report') {
+      const body = JSON.parse(await readBody(req, 8192));
+      const items = (Array.isArray(body.r) ? body.r : [])
+        .slice(0, 40)
+        .filter((x) => Array.isArray(x) && typeof x[0] === 'string' && (x[1] === 1 || x[1] === -1));
+      const cc = await countryOf(req);
+      if (cc && items.length) addReports(cc, clientIp(req), items);
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    return fail(res, 404, 'not found');
+  } catch (e) {
+    return fail(res, 400, 'bad request');
+  }
+}
+
 // ---------------------------------------------------------------- router
 const SEC = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; " +
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src * data: blob:; " +
     "media-src 'self' blob: https: http:; connect-src 'self' https: http:; worker-src 'self' blob:; " +
     "object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
 };
 
 const server = http.createServer((req, res) => {
   for (const k in SEC) res.setHeader(k, SEC[k]);
-  if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method not allowed');
   const { pathname } = new URL(req.url, 'http://x');
+  if (req.method === 'POST') return handlePost(req, res, pathname);
+  if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method not allowed');
   let m;
 
   if (pathname === '/api/data.json') {
@@ -583,9 +728,16 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ country }));
     });
   }
+  if (pathname === '/api/reach') {
+    return countryOf(req).then((country) => sendJSON(res, { country, probe: PC, learned: country ? learnedFor(country) : {} }, 'private, max-age=120'));
+  }
   if (pathname === '/api/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ ok: !!dataPayload, streams: Object.keys(STREAMS).length, probing, proxyActive: activeProxy }));
+    const c = { ok: 0, restricted: 0, dead: 0, untested: 0 };
+    for (const k in STREAMS) {
+      const s = H[k] ? H[k][0] : 0;
+      c[s === 1 ? 'ok' : s === 2 ? 'restricted' : s === -1 ? 'dead' : 'untested']++;
+    }
+    return sendJSON(res, { ok: !!dataPayload, streams: Object.keys(STREAMS).length, probeCountry: PC, probing, probe: probeStat, ...c, proxyActive: activeProxy });
   }
   if ((m = /^\/hls\/([\w-]{10})\.m3u8$/.exec(pathname))) {
     const sid = m[1];

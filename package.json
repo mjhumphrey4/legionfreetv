@@ -1,18 +1,32 @@
 {
   "name": "tvplayer",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Fast, login-free live TV streaming for free channels worldwide (iptv-org)",
   "main": "server.js",
   "private": true,
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "build": "node scripts/build.js"
+    "dev": "vite",
+    "build": "vite build",
+    "publish:web": "node scripts/build.js",
+    "lint": "tsc --noEmit"
   },
   "engines": {
     "node": ">=18"
   },
-  "dependencies": {
-    "hls.js": "^1.5.20"
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "hls.js": "^1.7.4",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
   }
 }
