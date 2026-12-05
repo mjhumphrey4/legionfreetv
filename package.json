@@ -1,0 +1,18 @@
+{
+  "name": "tvplayer",
+  "version": "1.0.0",
+  "description": "Fast, login-free live TV streaming for free channels worldwide (iptv-org)",
+  "main": "server.js",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "build": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "hls.js": "^1.5.20"
+  }
+}

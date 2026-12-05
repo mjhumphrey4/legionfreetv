@@ -1,0 +1,28 @@
+[Unit]
+Description=LegionFreeTv (channel list refresher + HLS proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tvplayer
+Group=tvplayer
+WorkingDirectory=/opt/tvplayer
+EnvironmentFile=/etc/tvplayer.env
+ExecStart=/usr/bin/env node server.js
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/www/tv/api /var/lib/tvplayer
+
+[Install]
+WantedBy=multi-user.target
